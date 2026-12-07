@@ -3,6 +3,6 @@ __pycache__/
 .venv/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
 build/
 dist/
-aws_route53_manager/_version.py

@@ -1,24 +1,23 @@
 """Command-line interface for Route 53 record management."""
 
 import argparse
-import sys
+from typing import Final
 
 from .enums import RecordAction, RecordType
 from .errors import RecordValidationError, Route53ManagerError
-from .logging import (
-    DEFAULT_LOG_LEVEL,
-    SUPPORTED_LOG_LEVELS,
-    LoggingConfigurationError,
-    configure_logging,
-    logger,
-)
+from .logging_setup import DEFAULT_LOG_LEVEL, SUPPORTED_LOG_LEVELS, configure_logging, logger
 from .manager import Route53Manager
 from .models import RecordChangeRequest
+from .version import __version__
 
-DEFAULT_ACTION = RecordAction.CREATE.value
-DEFAULT_RECORD_TTL = 300
-DEFAULT_RECORD_TYPE = RecordType.A.value
-PROGRAM_NAME = "aws-route53-manager"
+DEFAULT_ACTION: Final = RecordAction.CREATE
+DEFAULT_RECORD_TTL: Final = 300
+DEFAULT_RECORD_TYPE: Final = RecordType.A
+PROGRAM_NAME: Final = "aws-route53-manager"
+
+EXIT_SUCCESS: Final = 0
+EXIT_FAILURE: Final = 1
+EXIT_INTERRUPTED: Final = 130
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -26,7 +25,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=PROGRAM_NAME,
         description="Manage Route 53 hosted zone DNS records.",
+        suggest_on_error=True,
+        color=True,
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument(
         "record_name",
         metavar="record",
@@ -86,7 +88,7 @@ def build_change_request(parsed_args: argparse.Namespace) -> RecordChangeRequest
 
 
 def parse_arguments(args: list[str] | None = None) -> tuple[argparse.Namespace, RecordChangeRequest]:
-    """Parse CLI arguments and return validated input data."""
+    """Parse CLI arguments and return validated input data, exiting with status 2 on invalid input."""
     parser = build_parser()
     parsed_args = parser.parse_args(args)
 
@@ -101,15 +103,7 @@ def parse_arguments(args: list[str] | None = None) -> tuple[argparse.Namespace, 
 def main(argv: list[str] | None = None) -> int:
     """Parse arguments, submit the change, and return an exit code."""
     parsed_args, change_request = parse_arguments(argv)
-
-    try:
-        configure_logging(
-            parsed_args.log_level,
-            include_timestamps=parsed_args.log_timestamps,
-        )
-    except LoggingConfigurationError as exc:
-        sys.stderr.write(f"Error: {exc}\n")
-        return 1
+    configure_logging(parsed_args.log_level, include_timestamps=parsed_args.log_timestamps)
 
     try:
         logger.debug(
@@ -118,18 +112,20 @@ def main(argv: list[str] | None = None) -> int:
             change_request.record_name,
             change_request.record_type,
         )
-        route53_manager = Route53Manager()
-        change_result = route53_manager.submit_record_change(change_request)
+        change_result = Route53Manager().submit_record_change(change_request)
     except Route53ManagerError as exc:
         logger.error("{}", exc)
-        return 1
+        return EXIT_FAILURE
+    except KeyboardInterrupt:
+        logger.warning("Interrupted. The change may or may not have been submitted; check Route 53 before retrying.")
+        return EXIT_INTERRUPTED
 
     logger.success(
         "Submitted {} request for {} in hosted zone {} (change id: {}, status: {})",
         change_request.action,
         change_request.record_name,
         change_result.hosted_zone_name,
-        change_result.change_id or "unknown",
+        change_result.change_id,
         change_result.status,
     )
-    return 0
+    return EXIT_SUCCESS

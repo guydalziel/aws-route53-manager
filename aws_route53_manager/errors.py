@@ -5,10 +5,6 @@ class Route53ManagerError(Exception):
     """Base exception for Route 53 manager failures."""
 
 
-class DependencyError(Route53ManagerError):
-    """Raised when an optional runtime dependency is unavailable."""
-
-
 class InvalidAwsResponseError(Route53ManagerError):
     """Raised when the AWS SDK returns an unexpected response shape."""
 

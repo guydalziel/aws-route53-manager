@@ -1,30 +1,42 @@
-"""Validation helpers for Route 53 record changes."""
+"""Validation helpers for Route 53 record changes.
+
+Every value that reaches the AWS API passes through this module first. Error messages use ``repr`` for
+user-supplied text so that control characters in arguments cannot be replayed to the terminal.
+"""
 
 import ipaddress
+from typing import Final, assert_never
 
 from .enums import RecordType
 from .errors import RecordValidationError
+
+type RecordTypeInput = RecordType | str
 
 
 class RecordInputValidator:
     """Validate and normalise CLI input for Route 53 record changes."""
 
-    MAX_FQDN_LENGTH = 253
-    MAX_LABEL_LENGTH = 63
+    MAX_FQDN_LENGTH: Final = 253
+    MAX_LABEL_LENGTH: Final = 63
+    # Route 53 stores TTL as a signed 32-bit integer.
+    MAX_TTL: Final = 2_147_483_647
+    LABEL_PUNCTUATION: Final = frozenset("-_")
 
     @classmethod
     def validate_ttl(cls, value: int | str) -> int:
-        """Validate that a TTL is a non-negative integer."""
-        if isinstance(value, bool):
-            raise RecordValidationError(f"invalid TTL '{value}'")
+        """Validate that a TTL is an integer within the range Route 53 accepts."""
+        match value:
+            case bool():
+                raise RecordValidationError(f"invalid TTL {value!r}")
+            case int():
+                ttl = value
+            case str() if (digits := value.strip()).isascii() and digits.isdigit():
+                ttl = int(digits)
+            case _:
+                raise RecordValidationError(f"invalid TTL {value!r}")
 
-        try:
-            ttl = int(value)
-        except (TypeError, ValueError) as exc:
-            raise RecordValidationError(f"invalid TTL '{value}'") from exc
-
-        if ttl < 0:
-            raise RecordValidationError(f"invalid TTL '{value}'")
+        if not 0 <= ttl <= cls.MAX_TTL:
+            raise RecordValidationError(f"invalid TTL {value!r}: must be between 0 and {cls.MAX_TTL} seconds")
 
         return ttl
 
@@ -34,7 +46,7 @@ class RecordInputValidator:
         return cls.validate_dns_name(record_name, allow_wildcard=True)
 
     @classmethod
-    def validate_record_value(cls, record_type: RecordType | str, record_value: str) -> str:
+    def validate_record_value(cls, record_type: RecordTypeInput, record_value: str) -> str:
         """Validate and normalise a record value for the requested record type."""
         if not isinstance(record_value, str):
             raise RecordValidationError("record value must be a string")
@@ -52,7 +64,7 @@ class RecordInputValidator:
             case RecordType.CNAME:
                 return cls.validate_cname_target(cleaned_value)
             case _:
-                raise RecordValidationError(f"unsupported record type '{record_type}'")
+                assert_never(normalised_record_type)
 
     @classmethod
     def validate_cname_target(cls, record_value: str) -> str:
@@ -60,26 +72,26 @@ class RecordInputValidator:
         return cls.validate_dns_name(record_value, allow_wildcard=False)
 
     @classmethod
-    def validate_dns_name(cls, value: str, allow_wildcard: bool) -> str:
+    def validate_dns_name(cls, value: str, *, allow_wildcard: bool) -> str:
         """Validate and normalise a DNS name."""
-        if not isinstance(value, str):
-            raise RecordValidationError("DNS names must be strings")
-
         normalised_name = cls.normalise_dns_name(value)
 
         if not normalised_name or len(normalised_name) > cls.MAX_FQDN_LENGTH:
-            raise RecordValidationError(f"invalid FQDN '{value}'")
+            raise RecordValidationError(f"invalid FQDN {value!r}")
 
         labels = normalised_name.split(".")
         if len(labels) < 2:
-            raise RecordValidationError(f"invalid FQDN '{value}'")
+            raise RecordValidationError(f"invalid FQDN {value!r}")
+
+        if labels[-1].isdigit():
+            raise RecordValidationError(f"invalid FQDN {value!r}: the top-level label cannot be numeric")
 
         for index, label in enumerate(labels):
             if allow_wildcard and index == 0 and label == "*":
                 continue
 
             if not cls.is_valid_dns_label(label):
-                raise RecordValidationError(f"invalid FQDN '{value}'")
+                raise RecordValidationError(f"invalid FQDN {value!r}")
 
         return normalised_name
 
@@ -92,7 +104,7 @@ class RecordInputValidator:
         try:
             return str(ipaddress.IPv4Address(value))
         except ipaddress.AddressValueError as exc:
-            raise RecordValidationError(f"invalid IPv4 address '{value}'") from exc
+            raise RecordValidationError(f"invalid IPv4 address {value!r}") from exc
 
     @classmethod
     def validate_ipv6_address(cls, value: str) -> str:
@@ -101,9 +113,14 @@ class RecordInputValidator:
             raise RecordValidationError("IPv6 addresses must be strings")
 
         try:
-            return str(ipaddress.IPv6Address(value))
+            address = ipaddress.IPv6Address(value)
         except ipaddress.AddressValueError as exc:
-            raise RecordValidationError(f"invalid IPv6 address '{value}'") from exc
+            raise RecordValidationError(f"invalid IPv6 address {value!r}") from exc
+
+        if address.scope_id is not None:
+            raise RecordValidationError(f"invalid IPv6 address {value!r}: scope identifiers are not valid in DNS records")
+
+        return str(address)
 
     @classmethod
     def normalise_dns_name(cls, value: str) -> str:
@@ -111,7 +128,7 @@ class RecordInputValidator:
         if not isinstance(value, str):
             raise RecordValidationError("DNS names must be strings")
 
-        return value.strip().rstrip(".").lower()
+        return value.strip().removesuffix(".").lower()
 
     @classmethod
     def is_valid_dns_label(cls, label: str) -> bool:
@@ -119,14 +136,7 @@ class RecordInputValidator:
         if not label or len(label) > cls.MAX_LABEL_LENGTH:
             return False
 
-        if label[0] == "-" or label[-1] == "-":
+        if label.startswith("-") or label.endswith("-"):
             return False
 
-        for character in label:
-            if character in "-_":
-                continue
-
-            if not (character.isascii() and character.isalnum()):
-                return False
-
-        return True
+        return all(character in cls.LABEL_PUNCTUATION or (character.isascii() and character.isalnum()) for character in label)
